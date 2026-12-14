@@ -1,0 +1,9 @@
+{
+  "name": "tgdrive",
+  "version": "0.2.0",
+  "description": "Use your own private Telegram channel as a Windows drive (T:)",
+  "main": "tgdrive.js",
+  "scripts": { "start": "node tgdrive.js start", "test": "node test/run.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "big-integer": "^1.6.52", "telegram": "^2.26.0" }
+}
