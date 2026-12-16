@@ -11,8 +11,20 @@ const CHUNK = 64 * 1024;
 const TAG = 16;
 const STRIDE = CHUNK + TAG;
 
+function requirePassword(password) {
+  if (typeof password !== "string" || !password) throw new Error("Encryption password required");
+  return password;
+}
+
 const deriveKey = (password, salt) =>
-  crypto.scryptSync(password, salt, 32, { N: 1 << 15, r: 8, p: 1, maxmem: 128 * 1024 * 1024 });
+  crypto.scryptSync(requirePassword(password), salt, 32, { N: 1 << 15, r: 8, p: 1, maxmem: 128 * 1024 * 1024 });
+
+const deriveKeyAsync = (password, salt) =>
+  new Promise((resolve, reject) => {
+    crypto.scrypt(requirePassword(password), salt, 32, { N: 1 << 15, r: 8, p: 1, maxmem: 128 * 1024 * 1024 }, (e, key) =>
+      e ? reject(e) : resolve(key)
+    );
+  });
 
 const nonceFor = (i) => {
   const n = Buffer.alloc(12);
@@ -36,6 +48,23 @@ class ChunkEncrypt extends Transform {
     this.pending = Buffer.alloc(0);
     this.i = 0;
     this.plainBytes = 0;
+    this.out = [];
+    this.pendingCb = null;
+  }
+  _pump(cb) {
+    while (this.out.length) {
+      if (!this.push(this.out.shift())) {
+        this.pendingCb = cb;
+        return;
+      }
+    }
+    cb();
+  }
+  _read() {
+    if (!this.pendingCb) return;
+    const cb = this.pendingCb;
+    this.pendingCb = null;
+    this._pump(cb);
   }
   _transform(data, enc, cb) {
     try {
@@ -43,16 +72,16 @@ class ChunkEncrypt extends Transform {
       this.pending = this.pending.length ? Buffer.concat([this.pending, data]) : data;
       // keep at least 1 byte back so the final chunk can be flagged as last
       while (this.pending.length > CHUNK) {
-        this.push(seal(this.key, this.i++, this.pending.subarray(0, CHUNK), false));
+        this.out.push(seal(this.key, this.i++, this.pending.subarray(0, CHUNK), false));
         this.pending = this.pending.subarray(CHUNK);
       }
-      cb();
+      this._pump(cb);
     } catch (e) { cb(e); }
   }
   _flush(cb) {
     try {
-      if (this.pending.length) this.push(seal(this.key, this.i++, this.pending, true));
-      cb();
+      if (this.pending.length) this.out.push(seal(this.key, this.i++, this.pending, true));
+      this._pump(cb);
     } catch (e) { cb(e); }
   }
 }
@@ -118,8 +147,17 @@ function makeCheck(password) {
   return { salt: salt.toString("hex"), hash: crypto.createHash("sha256").update(deriveKey(password, salt)).digest("hex") };
 }
 function checkPassword(password, chk) {
-  const h = crypto.createHash("sha256").update(deriveKey(password, Buffer.from(chk.salt, "hex"))).digest();
-  return crypto.timingSafeEqual(h, Buffer.from(chk.hash, "hex"));
+  try {
+    if (!chk || typeof chk.salt !== "string" || typeof chk.hash !== "string") return false;
+    const want = Buffer.from(chk.hash, "hex");
+    if (want.length !== 32) return false;
+    const h = crypto.createHash("sha256").update(deriveKey(password, Buffer.from(chk.salt, "hex"))).digest();
+    return crypto.timingSafeEqual(h, want);
+  } catch {
+    return false;
+  }
 }
 
-module.exports = { CHUNK, deriveKey, storedSize, ChunkEncrypt, storedRange, openRange, sealBlob, openBlob, makeCheck, checkPassword };
+module.exports = {
+  CHUNK, deriveKey, deriveKeyAsync, storedSize, ChunkEncrypt, storedRange, openRange, sealBlob, openBlob, makeCheck, checkPassword,
+};

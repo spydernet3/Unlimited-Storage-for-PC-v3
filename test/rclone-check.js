@@ -13,7 +13,11 @@ const client = {
   async *iterDownload({ file, offset, requestSize }) { const d = msgs.get(file.id).data; for (let o = Number(offset); o < d.length; o += requestSize) yield d.subarray(o, o + requestSize); },
   async deleteMessages(ch, ids) { ids.forEach((i) => msgs.delete(i)); },
 };
-const run = (args, env) => new Promise((res) => execFile(RCLONE, args, { env: { ...process.env, ...env } }, (e, so, se) => res({ ok: !e, out: so, err: se })));
+const run = (args, env) => new Promise((res) => execFile(RCLONE, args, {
+  env: { ...process.env, ...env },
+  timeout: 120000,
+  windowsHide: true,
+}, (e, so, se) => res({ ok: !e, out: so || "", err: (se || "") + (e && e.killed ? " (rclone timed out)" : "") })));
 (async () => {
   const store = new TelegramStore(client, {}, { partSize: 2 * BLOCK });
   const index = new IndexStore(path.join(process.env.TGD_HOME, "i.json"));

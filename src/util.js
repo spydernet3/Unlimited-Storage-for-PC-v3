@@ -3,6 +3,7 @@ const fs = require("fs");
 const fsp = fs.promises;
 const os = require("os");
 const path = require("path");
+const crypto = require("crypto");
 const readline = require("readline/promises");
 const { Writable } = require("stream");
 const { spawnSync } = require("child_process");
@@ -10,19 +11,54 @@ const { spawnSync } = require("child_process");
 const HOME = process.env.TGD_HOME || path.join(os.homedir(), ".tgdrive");
 const FILES = { CONFIG: path.join(HOME, "config.json"), INDEX: path.join(HOME, "index.json") };
 
+// A missing file is normal. A corrupt or unreadable file is not: silently
+// treating it as empty can overwrite a good index/backup with an empty one.
 async function readJson(file, fallback) {
+  let text;
   try {
-    return JSON.parse(await fsp.readFile(file, "utf8"));
-  } catch {
-    return fallback;
+    text = await fsp.readFile(file, "utf8");
+  } catch (e) {
+    if (e.code === "ENOENT") return fallback;
+    throw new Error(`Could not read ${file}: ${e.message}`);
+  }
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1); // tolerate a UTF-8 BOM
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw new Error(`Invalid JSON in ${file}: ${e.message}`);
   }
 }
 
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function writeJson(file, data) {
   await fsp.mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  await fsp.writeFile(tmp, JSON.stringify(data, null, 2));
-  await fsp.rename(tmp, file);
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  let fh = null;
+  try {
+    fh = await fsp.open(tmp, "w", 0o600);
+    // Compact JSON: the index can hold hundreds of thousands of entries and
+    // pretty-printing it blocked the event loop for long enough to stall
+    // WebDAV requests (Explorer showed "not responding").
+    await fh.writeFile(JSON.stringify(data), "utf8");
+    await fh.sync().catch(() => {});
+    await fh.close();
+    fh = null;
+    // Windows can transiently lock the target (antivirus, sync clients).
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fsp.rename(tmp, file);
+        break;
+      } catch (e) {
+        if (attempt >= 3 || !["EPERM", "EBUSY", "EACCES"].includes(e.code)) throw e;
+        await delay(100);
+      }
+    }
+  } catch (e) {
+    if (fh) await fh.close().catch(() => {});
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
 }
 
 // One shared prompt reader. Lines typed or pasted ahead of time are queued, never lost.
@@ -86,24 +122,40 @@ function dpapi(mode, text) {
   const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
     input: text,
     encoding: "utf8",
+    timeout: 15000,
+    maxBuffer: 4 * 1024 * 1024,
     windowsHide: true,
   });
+  if (r.error) throw new Error("DPAPI " + mode + " failed: " + r.error.message);
   if (r.status !== 0 || !r.stdout.trim()) throw new Error("DPAPI " + mode + " failed: " + (r.stderr || "").trim());
   return r.stdout.trim();
 }
 
 async function saveConfig(cfg) {
   const out = { ...cfg };
-  if (process.platform === "win32" && (out.session || out.apiHash)) {
+  const hasSecrets = !!(out.session || out.apiHash || out.encPassword);
+  if (process.platform === "win32" && hasSecrets) {
     try {
-      out.secretsProtected = dpapi("protect", JSON.stringify({ session: out.session, apiHash: out.apiHash, encPassword: out.encPassword }));
+      out.secretsProtected = dpapi(
+        "protect",
+        JSON.stringify({ session: out.session, apiHash: out.apiHash, encPassword: out.encPassword })
+      );
       delete out.session;
       delete out.apiHash;
       delete out.encPassword;
       delete out.sessionProtected;
     } catch (e) {
+      // Never silently write a Telegram session/password in plain text.
+      if (process.env.TGD_ALLOW_PLAINTEXT_SECRETS !== "1") {
+        throw new Error(
+          "Could not encrypt the saved login with Windows DPAPI (" + e.message + "). " +
+            "Refusing to store secrets as plain text. Fix PowerShell/DPAPI or set TGD_ALLOW_PLAINTEXT_SECRETS=1."
+        );
+      }
       console.warn("Warning: could not encrypt the saved login with Windows (" + e.message + "). Stored as plain text.");
     }
+  } else if (hasSecrets && process.env.TGD_ALLOW_PLAINTEXT_SECRETS !== "1") {
+    throw new Error("Refusing to store Telegram secrets without Windows DPAPI. Set TGD_ALLOW_PLAINTEXT_SECRETS=1 to override.");
   }
   await writeJson(FILES.CONFIG, out);
 }
