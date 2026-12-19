@@ -4,6 +4,7 @@ const os = require("os");
 const fs = require("fs");
 const path = require("path");
 const { FILES, ask, saveConfig, loadConfig } = require("./src/util");
+const { spawnSync } = require("child_process");
 const { IndexStore } = require("./src/index-store");
 const { TelegramStore, loginInteractive, connectFromConfig, channelPeerId, DEFAULT_PART, BLOCK } = require("./src/telegram-store");
 const { createWebDav } = require("./src/webdav");
@@ -102,10 +103,24 @@ function pidAlive(pid) {
   if (!pid) return false;
   try {
     process.kill(pid, 0);
-    return true;
   } catch (e) {
-    return e.code === "EPERM";
+    if (e.code !== "EPERM") return false;
   }
+  // Windows reuses PIDs quickly after a reboot. A lock file left behind by an
+  // unclean shutdown must not be mistaken for a running tgdrive just because
+  // its old PID now belongs to some unrelated process.
+  if (process.platform === "win32") {
+    const r = spawnSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 5000,
+    });
+    if (r.status === 0 && typeof r.stdout === "string") {
+      const line = r.stdout.trim();
+      if (line && !/^"node\.exe"/i.test(line)) return false;
+    }
+  }
+  return true;
 }
 
 function acquireLock() {
